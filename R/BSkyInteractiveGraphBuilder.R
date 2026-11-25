@@ -583,6 +583,7 @@ BSkyGraphBuilderInternalCore <- function(tempDatasetRDataFilePath = c(), graph_a
 							uiOutput("position_ui"),  # for histogram and bar chart
 
 							uiOutput("change_outlier_red_ui"),  # for boxplot
+							uiOutput("line_points_ui"),  # for line chart - show data points on the line
 							uiOutput("jitter_ui"),  # for scatter and boxplot
 							div(style = "margin-left: 30px;", uiOutput("jitter_spread_width_ui")),
 
@@ -1292,6 +1293,16 @@ BSkyGraphBuilderInternalCore <- function(tempDatasetRDataFilePath = c(), graph_a
 		
 		# For Scatter, Box and Interval plot jitter points
 		# Render checkbox to show or not the jitter points for box plot
+		# Line chart option - checkbox whether to show the individual data points on the line
+		output$line_points_ui <- renderUI({
+		req(input$plot_type == 'line')
+		  checkboxInput(
+			"line_show_points",
+			"Show Data Points on the Line",
+			value = TRUE
+		  )
+		})
+
 		output$jitter_ui <- renderUI({
 		req(input$plot_type %in% c('scatter','box','interval'))
 		  checkboxInput(
@@ -1577,6 +1588,10 @@ BSkyGraphBuilderInternalCore <- function(tempDatasetRDataFilePath = c(), graph_a
 				if (input$plot_type == "imr") {
 				  if (var_id == "y_var") effective_label <- "Y Variable - Measurement (required for I-MR)"
 				  if (var_id == "x_var") effective_label <- "X Variable - Index or Label (optional for I-MR)"
+				}
+				# Context-aware label for Line chart (X is optional)
+				if (input$plot_type == "line" && var_id == "x_var") {
+				  effective_label <- "X Variable (optional for Line - if blank, rows are plotted in dataset order by ID)"
 				}
 				# Context-aware label for Interval plot
 				if (input$plot_type == "interval") {
@@ -2072,7 +2087,11 @@ BSkyGraphBuilderInternalCore <- function(tempDatasetRDataFilePath = c(), graph_a
 		#req(!facet_resetting())
 		
 		#if (input$plot_type %in% c("scatter", "line", "histogram", "bar", "box","dot")) {
-		if (input$plot_type %in% c("scatter", "line", "histogram", "bar","dot")) {
+		# Line chart: X variable is optional. If left blank, y values are plotted in
+		# dataset row order against row_id (assigned in filtered_data() before any filtering)
+		line_x_by_row <- identical(input$plot_type, "line") && (is.null(input$x_var) || input$x_var == "")
+
+		if (input$plot_type %in% c("scatter", "histogram", "bar","dot")) {
 		  req(input$x_var)
 		}
 		if (input$plot_type %in% c("imr")) {
@@ -2099,6 +2118,8 @@ BSkyGraphBuilderInternalCore <- function(tempDatasetRDataFilePath = c(), graph_a
 			aes_args <- list(
 			  x = if (input$plot_type %in% c("box") && (is.null(input$x_var) || input$x_var == "")) {
 				""
+			  } else if (line_x_by_row) {
+				as.name("row_id")
 			  } else {
 				as.name(input$x_var)
 			  }
@@ -2427,10 +2448,28 @@ BSkyGraphBuilderInternalCore <- function(tempDatasetRDataFilePath = c(), graph_a
 		} else if (plot_type == "line") {
 		  #req(input$y_var)
 		  if (input$y_var != ""){
+			  # Default TRUE until the checkbox exists (avoids relying on %||%)
+			  show_line_points <- is.null(input$line_show_points) || isTRUE(input$line_show_points)
+
 			  if (input$group_var != "") {
-				p <- p + geom_line(na.rm = TRUE, aes_string(group = input$group_var))
+				# Line and points take the group colour from the base aes (color = group_var)
+				p <- p + geom_line(na.rm = TRUE, aes_string(group = input$group_var), linewidth = 0.8)
+				if (show_line_points) {
+				  p <- p + geom_point(na.rm = TRUE, size = 1.5)
+				}
 			  } else {
-				p <- p + geom_line(na.rm = TRUE, aes(group = 1))
+				# Grey connecting line with black points on each observation
+				p <- p + geom_line(na.rm = TRUE, aes(group = 1), color = "grey45", linewidth = 0.8)
+				if (show_line_points) {
+				  p <- p + geom_point(na.rm = TRUE, size = 1.5, color = "black")
+				}
+			  }
+
+			  # No X variable: x axis is the row id in dataset order
+			  # (a user-supplied X-axis label from Themes & Options still overrides this)
+			  if (line_x_by_row) {
+				p <- p + scale_x_continuous(breaks = scales::pretty_breaks(n = 10)) +
+						 labs(x = "ID")
 			  }
 		  }
 
@@ -3397,6 +3436,9 @@ BSkyGraphBuilderInternalCore <- function(tempDatasetRDataFilePath = c(), graph_a
 				if (is_x_numeric) {
 					if (!is.null(input$x_var) && input$x_var !=''){
 						x_range <- range(plot_data[[input$x_var]], na.rm = TRUE)
+					}else if (line_x_by_row){
+						# Line chart without X variable: x axis is row_id
+						x_range <- range(plot_data$row_id, na.rm = TRUE)
 					}else{
 						#x_range = c(1,1)
 						x_range = NULL
