@@ -14,9 +14,9 @@
 #' @examples BSkyVersion()
 BSkyVersion<-function(fulldetails=TRUE)
 {
-	bskyver= "9.35"
-	bskydate="2026-11-25"
-	bskytime="11:40AM"
+	bskyver= "9.36"
+	bskydate="2026-12-10"
+	bskytime="02:40PM"
 
 
 	if(fulldetails)
