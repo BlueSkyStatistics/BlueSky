@@ -1,4 +1,7 @@
-BSkyExportOutputPro <- function(pandocPath, RMDpath, exportDirPath, exportFilename, exportFormat) #
+# useRmd = TRUE  : (old method) RMDpath/<exportFilename>.Rmd is rendered to <exportDirPath>/<exportFilename>.html with rmarkdown::render()
+# useRmd = FALSE : (new method) the app has already written <exportDirPath>/<exportFilename>.html directly. No render is done.
+# Default is TRUE so that an older app (calling with 5 arguments) keeps working exactly as before.
+BSkyExportOutputPro <- function(pandocPath, RMDpath, exportDirPath, exportFilename, exportFormat, useRmd = TRUE) #
 {
 	BSkyFunctionInit()
 	
@@ -16,39 +19,50 @@ BSkyExportOutputPro <- function(pandocPath, RMDpath, exportDirPath, exportFilena
 				
 				##normalizePath(file.path("folder", "subfolder", "file.txt"), mustWork = FALSE)
 				RMDfilename = normalizePath(file.path(RMDpath, paste(exportFilename, ".Rmd", sep='')), mustWork = FALSE)
-				#RMDfilename = normalizePath(file.path(exportDirPath, "temp", paste(exportFilename, ".Rmd", sep='')), mustWork = FALSE)
 				HTMLfilename = normalizePath(file.path(exportDirPath, paste(exportFilename, ".html", sep='')), mustWork = FALSE)
-				DOCXfilename = paste(exportFilename, ".docx", sep='')			
+				# full paths so the output location does not depend on the working directory
+				DOCXfilename = normalizePath(file.path(exportDirPath, paste(exportFilename, ".docx", sep='')), mustWork = FALSE)
+				PDFfilename = normalizePath(file.path(exportDirPath, paste(exportFilename, ".pdf", sep='')), mustWork = FALSE)
 			
-				library(rmarkdown);
-				library(pagedown);
 				#Need to add the pandoc installation directory path
 				Sys.setenv(PATH = paste(Sys.getenv("PATH"), '"',pandocPath,'"', sep = .Platform$path.sep));
 
-				#Save the BSky App's current Kable output table styling settings
-				bsky_orig_BSkyGetKableAndRmarkdownFormatting = BSkyGetKableAndRmarkdownFormatting();
-				bsky_orig_BSkyKabletableStylingOptions = uadatasets.sk$BSkyKabletableStylingOptions;
+				if(isTRUE(useRmd))
+				{
+					if(!file.exists(RMDfilename)){
+						stop(paste("R Markdown file not found:", RMDfilename))
+					}
+					library(rmarkdown);
 
-				# DOCX, PDF requires HTML so no need of 'if' because it is always needed
-				#if(exportFormat == 'HTML' || exportFormat == 'DOCX'){ 
-					#output_html = rmarkdown::render(RMDfilename, output_format = c("html_document"));
+					#Save the BSky App's current Kable output table styling settings
+					bsky_orig_BSkyGetKableAndRmarkdownFormatting = BSkyGetKableAndRmarkdownFormatting();
+					bsky_orig_BSkyKabletableStylingOptions = uadatasets.sk$BSkyKabletableStylingOptions;
+
+					# DOCX, PDF requires HTML so no need of 'if' because it is always needed
 					output_html = rmarkdown::render(RMDfilename, output_format = c("html_document"), output_file = HTMLfilename);
-				#	success = TRUE
-				#}
 
-				# Use do.call to unpack the list of four values and pass arguments in the correct order automatically
-				# Following 2 line moved inside finally, because even if the line above fails, I still need to execute
-				# these 2 lines.
-				# do.call(BSkySetKableAndRmarkdownFormatting, unname(bsky_orig_BSkyGetKableAndRmarkdownFormatting));
-				# uadatasets.sk$BSkyKabletableStylingOptions = bsky_orig_BSkyKabletableStylingOptions;
+					# Restoring of the Kable settings is done in 'finally' because even if render fails, they must be restored.
+				}
+				else
+				{
+					# HTML was created by the app (directly from the output). Nothing to render.
+					if(!file.exists(HTMLfilename)){
+						stop(paste("HTML file not found:", HTMLfilename))
+					}
+				}
 
+				if(exportFormat == 'HTML'){
+					success = TRUE
+				}
 				if(exportFormat == 'DOCX'){
+					library(rmarkdown);
 					rmarkdown::pandoc_convert(HTMLfilename, to = "docx", output = DOCXfilename);
 					success = TRUE
 				}
 				if(exportFormat == 'PDF'){
+					library(pagedown);
 					Sys.setenv(R_HOME = normalizePath(Sys.getenv("R_HOME")) )
-					pagedown::chrome_print(input = HTMLfilename) # , wait = 10, timeout = 300);
+					pagedown::chrome_print(input = HTMLfilename, output = PDFfilename) # , wait = 10, timeout = 300);
 					success = TRUE
 				}
 				if(exportFormat == 'PPTX'){
