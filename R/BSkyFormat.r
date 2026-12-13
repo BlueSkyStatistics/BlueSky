@@ -6453,7 +6453,11 @@ BSkyEvalRcommand <- function(RcommandString, numExprParse = -1, selectionStartpo
 			# print(bSkySplitIterationCount)
 			# print(bSkyVarnamesSplit)
 			# cat("\n<br>\n")
+			# print(working_datasetName)
+			# cat("\n<br>\n")
 			# print(splitDatasetName)
+			# cat("\n<br>\n")
+			# print(RcommandString)
 			# cat("\n<br>\n")
 			# print(RcommandString_modified_split_dataset)
 			# cat("\n<br>\n")
@@ -8136,7 +8140,214 @@ BSkyGetLibLoadMsgPrintSetting <- function()
 
 #28Feb2024 # change the original order of gsub from str0,str1,str2 to str1,str2,str0
 #21Jun2021
+#11 Dec 2026 - changes made to avoid dataset name substituion for cat(), print(), and BskyFormart() with an "" enclosed string when split is ON to avoid showing ugly dataset slice name in the putput
+
 BSkyDatasetNameSubstitute <- function(datasetName, toDatasetName, replaceOldColumnNames = c(), currentColumnNames = c(), RcommandString, splitOn = FALSE, preSplitDatasetName = c())
+{
+	#grep("(\\bdata=mtcarsmodified)\\b)|(\\bdata=\\s+mtcarsmodified)\\b)|(\\bdata\\s+=mtcarsmodified)\\b)|(\\bdata\\s+=\\s+mtcarsmodified)\\b)", abc)
+	#grep("((\\bdata=mtcarsmodified\\b)|(\\bdata=\\s+mtcarsmodified\\b)|(\\bdata\\s+=mtcarsmodified\\b)|(\\bdata\\s+=\\s+mtcarsmodified\\b))", abc)
+	
+	#grep_str = paste("(\\bdata=",datasetName,")\\b)|(\\bdata=\\s+",datasetName,")\\b)|\\bdata\\s+=\\s+",datasetName, "|(\\bdata\\s+=",datasetName,")\\b)", sep="")
+
+	grep_dataset_str0 = paste("((\\b",datasetName,"\\b))", sep="")
+	grep_dataset_str1 = paste("((\\bdata=",datasetName,"\\b)|(\\bdata=\\s+",datasetName,"\\b)|(\\bdata\\s+=",datasetName,"\\b)|(\\bdata\\s+=\\s+",datasetName,"\\b))", sep="")
+	grep_dataset_str2 = paste("((",datasetName,"\\[))", sep = "")
+	
+	
+	# print(grep_dataset_str0)
+	# print(grep_dataset_str1)
+	# print(grep_dataset_str2)
+	
+	#splitOn only: split a command string into pieces, marking the pieces that are print(...), cat(...) or BSkyFormat("...") / BSkyFormat(paste("...")) calls
+	#(found at any nesting level, quotes and comments are respected) so that dataset name substitution can be skipped for those pieces only
+	splitProtectedCalls = function(cmd)
+	{
+		chars = strsplit(cmd, "")[[1]]
+		nChars = length(chars)
+		if(nChars == 0) { return(list(pieces = cmd, protected = FALSE)) }
+	
+		#inCode is FALSE for characters that are inside a quoted string or a # comment
+		inCode = rep(TRUE, nChars)
+		quote = ""
+		dqOpen = 0
+		dqStart = c()
+		dqEnd = c()
+		i = 1
+		while(i <= nChars)
+		{
+			ch = chars[i]
+			if(quote != "")
+			{
+				inCode[i] = FALSE
+				if(ch == "\\" && i < nChars) { inCode[i + 1] = FALSE; i = i + 1 } else if(ch == quote) { if(quote == "\"") { dqStart = c(dqStart, dqOpen); dqEnd = c(dqEnd, i) }; quote = "" }
+			}
+			else if(ch == "#")
+			{
+				while(i <= nChars && chars[i] != "\n") { inCode[i] = FALSE; i = i + 1 }
+				next
+			}
+			else if(ch == "\"" || ch == "'" || ch == "`") { quote = ch; inCode[i] = FALSE; if(ch == "\"") { dqOpen = i } }
+			i = i + 1
+		}
+	
+		callPattern = "(?<![A-Za-z0-9._$@])(?:(?:print|cat)\\s*\\(|BSkyFormat\\s*\\(\\s*(?:paste0?\\s*\\(\\s*)?\")"
+		matchStart = gregexpr(callPattern, cmd, perl = TRUE)[[1]]
+		matchLen = attr(matchStart, "match.length")
+	
+		spanStart = c()
+		spanEnd = c()
+		lastEnd = 0
+		if(matchStart[1] != -1)
+		{
+			for(m in seq_along(matchStart))
+			{
+				st = matchStart[m]
+				if(st <= lastEnd || !inCode[st]) { next }
+				openIdx = st - 1 + which(chars[st:(st + matchLen[m] - 1)] == "(")[1]
+				depth = 0
+				closeIdx = NA
+				for(j in openIdx:nChars)
+				{
+					if(inCode[j] && chars[j] == "(") { depth = depth + 1 }
+					if(inCode[j] && chars[j] == ")") { depth = depth - 1; if(depth == 0) { closeIdx = j; break } }
+				}
+				if(is.na(closeIdx)) { next }
+				spanStart = c(spanStart, st)
+				spanEnd = c(spanEnd, closeIdx)
+				lastEnd = closeIdx
+			}
+		}
+	
+		#only the double quoted strings inside those calls are protected (not the other arguments, e.g. print(mtcars) is still substituted)
+		protStart = c()
+		protEnd = c()
+		for(q in seq_along(dqStart))
+		{
+			if(any(dqStart[q] >= spanStart & dqEnd[q] <= spanEnd)) { protStart = c(protStart, dqStart[q]); protEnd = c(protEnd, dqEnd[q]) }
+		}
+
+		pieces = c()
+		protectedFlag = c()
+		pos = 1
+		for(m in seq_along(protStart))
+		{
+			if(protStart[m] > pos)
+			{
+				pieces = c(pieces, paste(chars[pos:(protStart[m] - 1)], collapse = ""))
+				protectedFlag = c(protectedFlag, FALSE)
+			}
+			pieces = c(pieces, paste(chars[protStart[m]:protEnd[m]], collapse = ""))
+			protectedFlag = c(protectedFlag, TRUE)
+			pos = protEnd[m] + 1
+		}
+		if(pos <= nChars)
+		{
+			pieces = c(pieces, paste(chars[pos:nChars], collapse = ""))
+			protectedFlag = c(protectedFlag, FALSE)
+		}
+		return(list(pieces = pieces, protected = protectedFlag))
+	}
+
+	for(n in 1:length(RcommandString))
+	{
+		#replace the datasetName with toDatasetName
+		#RcommandString[n] = gsub(grep_dataset_str0, toDatasetName , RcommandString[n])
+		
+		#replace the data=datasetName with data=toDatasetName
+		#sub_str1 = paste("data=", toDatasetName) 
+		#RcommandString[n] = gsub(grep_dataset_str1, sub_str1, RcommandString[n])
+	
+		#substitute datasetName such as datasetName[index] that uses the convention to refer to its columns with toDatasetName[index]
+		#sub_str2 = paste(toDatasetName,"[",sep="")
+		#RcommandString[n] = gsub(grep_dataset_str2, sub_str2, RcommandString[n])
+		
+		#when splitOn is TRUE, dataset name substitution is skipped only for the print(), cat() and BSkyFormat("...") parts of the command;
+		#everything else in the same command string is still substituted
+		if(splitOn == TRUE) { cmdParts = splitProtectedCalls(RcommandString[n]) } else { cmdParts = list(pieces = RcommandString[n], protected = FALSE) }
+		
+		for(k in seq_along(cmdParts$pieces))
+		{
+			cmdSegment = cmdParts$pieces[k]
+		
+			if(cmdParts$protected[k] == FALSE)
+			{
+				#replace the data=datasetName with data=toDatasetName
+				sub_str1 = paste("data=", toDatasetName) 
+				cmdSegment = gsub(grep_dataset_str1, sub_str1, cmdSegment)
+		
+				#substitute datasetName such as datasetName[index] that uses the convention to refer to its columns with toDatasetName[index]
+				sub_str2 = paste(toDatasetName,"[",sep="")
+				cmdSegment = gsub(grep_dataset_str2, sub_str2, cmdSegment)
+		
+				#replace the datasetName with toDatasetName
+				cmdSegment = gsub(grep_dataset_str0, toDatasetName , cmdSegment)
+			}
+		
+			cmdParts$pieces[k] = cmdSegment
+		}
+		RcommandString[n] = paste(cmdParts$pieces, collapse="")
+		
+		
+		#substitute the column names 
+		if(length(replaceOldColumnNames) > 0 && length(currentColumnNames) > 0)
+		{
+			fromDatsetColumnNames = dimnames(eval(parse(text = datasetName), envir = globalenv()))[[2]]
+			
+			if(splitOn == TRUE)
+			{
+				toDatsetColumnNames = dimnames(eval(parse(text = preSplitDatasetName), envir = globalenv()))[[2]]
+				currentDatasetName = preSplitDatasetName
+			}
+			else
+			{
+				toDatsetColumnNames = dimnames(eval(parse(text = toDatasetName), envir = globalenv()))[[2]] 
+				currentDatasetName = toDatasetName
+			}
+			
+			if(length(replaceOldColumnNames) <= length(currentColumnNames))
+			{
+				loop_count = length(replaceOldColumnNames)
+			}
+			else
+			{
+				loop_count = length(currentColumnNames)
+			}
+			
+			for(j in 1:loop_count)
+			{
+				# cat("<pre class=\"r\"><code>")
+				# cat("\n======= Replacing =======\n")
+				# print(datasetName)
+				# print(toDatasetName)
+				# print(fromDatsetColumnNames)
+				# print(replaceOldColumnNames[j])
+				# print(toDatsetColumnNames)
+				# print(currentColumnNames[j])
+				
+				replaceOldColumnNamesClass = class(eval(parse(text = paste(datasetName, "$", replaceOldColumnNames[j], sep="")), envir = globalenv()))
+				currentColumnNamesClass = class(eval(parse(text = paste(currentDatasetName, "$", currentColumnNames[j], sep="")), envir = globalenv()))
+				
+				if((replaceOldColumnNames[j] %in% fromDatsetColumnNames) && (currentColumnNames[j] %in% toDatsetColumnNames) && replaceOldColumnNamesClass == currentColumnNamesClass)
+				{	
+					# cat("\n======= col map exists =======\n")
+					# print(RcommandString[n])
+					RcommandString[n] = gsub(replaceOldColumnNames[j], currentColumnNames[j], RcommandString[n])
+					# cat("\n")
+					# print(RcommandString[n])
+					
+				}
+				
+				#cat("</code></pre>")
+			}
+		}
+	}
+	
+	return(invisible(RcommandString))
+}
+
+
+#original function from 21 June 2021
+BSkyDatasetNameSubstitute.NOT.IN.USE <- function(datasetName, toDatasetName, replaceOldColumnNames = c(), currentColumnNames = c(), RcommandString, splitOn = FALSE, preSplitDatasetName = c())
 {
 	#grep("(\\bdata=mtcarsmodified)\\b)|(\\bdata=\\s+mtcarsmodified)\\b)|(\\bdata\\s+=mtcarsmodified)\\b)|(\\bdata\\s+=\\s+mtcarsmodified)\\b)", abc)
 	#grep("((\\bdata=mtcarsmodified\\b)|(\\bdata=\\s+mtcarsmodified\\b)|(\\bdata\\s+=mtcarsmodified\\b)|(\\bdata\\s+=\\s+mtcarsmodified\\b))", abc)
