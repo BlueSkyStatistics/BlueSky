@@ -318,6 +318,17 @@ BSkyProcessNewDataset <-function(datasetName, NAstrings = c("NA"), stringAsFacto
 						eval(parse(text=paste('attr(',datasetname,',"maxfactor") <-', bskymaxfactors)))
 						eval(parse(text=paste('attr(',datasetname,',"processDS") <- TRUE')))
 						UAcreateExtraAttributes(datasetname, "RDATA")
+						#10Dec2026 UAcreateExtraAttributes() above resets "split", "splitcolumnnames" and "splitcolumnindex".
+						# This function runs every time a dialog opens on a new/blank dataset (e.g. Dataset1 that the user pasted into),
+						# so a split the user set earlier was silently removed. Put back the split saved in BSkyblankDSlevelAttr.
+						# Trimming only drops empty rows at the bottom and empty cols on the right, so the split columns and their
+						# indexes are still valid here.
+						if(length(BSkyblankDSlevelAttr) > 0 && isTRUE(as.logical(BSkyblankDSlevelAttr$split[1])))
+						{
+							eval(parse(text=paste('attr(',datasetname,',"split") <- BSkyblankDSlevelAttr$split')))
+							eval(parse(text=paste('attr(',datasetname,',"splitcolumnnames") <- BSkyblankDSlevelAttr$splitcolumnnames')))
+							eval(parse(text=paste('attr(',datasetname,',"splitcolumnindex") <- BSkyblankDSlevelAttr$splitcolumnindex')))
+						}
 						blankDScolremoved <<- maxCols - colcount ##maxcols=15 and colcount is col in subDS after cleanup
 				}
 			}
