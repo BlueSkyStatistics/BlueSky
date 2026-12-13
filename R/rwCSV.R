@@ -95,8 +95,17 @@ UAreadCSV <- function(csvfilename, datasetname, Header=TRUE, replace=FALSE,chara
 			}
 		}
 
+		## An empty grouping character means "use the default" (as the CSV Options dialog says).
+		## readr only applies its default (',' with decimal '.', '.' with decimal ',') when
+		## grouping_mark is omitted; an explicit '' turns grouping off and "2,553" stays text.
+		groupingArg = ''
+		if(!is.null(groupingChar) && nzchar(groupingChar))
+		{
+			groupingArg = paste(', grouping_mark = \'', groupingChar, '\'', sep='')
+		}
+
 		#R command to open data file //, show_col_types = FALSE
-		corecommand= paste('readr::read_delim(file = \'',csvfilename,'\', col_names = ',Header,',delim = \'',sepCh,'\', skip = ',skipLines,', locale = locale(decimal_mark = \'',deciCh,'\', grouping_mark = \'',groupingChar,'\'))', sep='')
+		corecommand= paste('readr::read_delim(file = \'',csvfilename,'\', col_names = ',Header,',delim = \'',sepCh,'\', skip = ',skipLines,', locale = locale(decimal_mark = \'',deciCh,'\'',groupingArg,'))', sep='')
 		
 		#reset global error-warning flag
 		eval(parse(text="bsky_opencommand_execution_an_exception_occured = FALSE"), envir=globalenv())
