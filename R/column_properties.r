@@ -2245,26 +2245,40 @@ BSkyMakeColumnNumericNew <- function(colNameOrIndex, dataSetNameOrIndex) {
 				# Empty strings → NA
 				var_data[var_data == ""] <- NA
 
-				# mon_decimal_point respects LC_MONETARY (e.g. "," on Polish) even when LC_NUMERIC=C
-				deciCh       <- Sys.localeconv()[["mon_decimal_point"]]
-				groupingChar <- Sys.localeconv()[["thousands_sep"]]
+				# Use the LC_MONETARY separators (e.g. decimal "," on Polish). R keeps LC_NUMERIC=C,
+				# so decimal_point is always "." and thousands_sep is always ""
+				localeInfo   <- Sys.localeconv()
+				deciCh       <- localeInfo[["mon_decimal_point"]]
+				groupingChar <- localeInfo[["mon_thousands_sep"]]
+				# The C locale (e.g. a macOS app started without LANG) reports no separators at all
+				if (!nzchar(deciCh))       deciCh       <- "."
+				if (!nzchar(groupingChar)) groupingChar <- if (deciCh == ",") "." else ","
 
 				# Strip whitespace first, including Unicode non-breaking spaces;
 				# then blank out whitespace-only strings so they become NA like ""
 				cleaned <- gsub("\\s+", "", var_data, perl = TRUE)
 				cleaned[cleaned == ""] <- NA
 
-				# Remove grouping separator before replacing decimal so "1.234,56" -> "1234,56" -> "1234.56"
-				if (nzchar(groupingChar) && groupingChar != deciCh) {
-					cleaned <- gsub(groupingChar, "", cleaned, fixed = TRUE)
+				# Remove grouping separator before replacing decimal so "1.234,56" -> "1234,56" -> "1234.56".
+				# Only strip it from correctly grouped numbers, so "3,5" (English) does not become 35
+				# and "0.123" (German) does not become 123
+				misgrouped <- rep(FALSE, length(cleaned))
+				if (groupingChar != deciCh) {
+					groupedPattern <- paste0("^[-+]?[1-9]\\d{0,2}(?:\\Q", groupingChar, "\\E\\d{3})+(?:\\Q", deciCh, "\\E\\d*)?$")
+					grouped <- grepl(groupedPattern, cleaned, perl = TRUE)
+					cleaned[grouped] <- gsub(groupingChar, "", cleaned[grouped], fixed = TRUE)
+					# A column cannot use the same character for grouping in one row and as a decimal
+					# point in another: German "1.234" next to "2.5" is reported, not read as 1234 and 2.5
+					if (any(grouped)) misgrouped <- grepl(groupingChar, cleaned, fixed = TRUE)
 				}
 
 				# Normalise decimal separator to "." for as.numeric
-				if (nzchar(deciCh) && deciCh != ".") {
+				if (deciCh != ".") {
 					cleaned <- gsub(deciCh, ".", cleaned, fixed = TRUE)
 				}
 
 				numeric_data <- suppressWarnings(as.numeric(cleaned))
+				numeric_data[misgrouped] <- NA
 			}
 
 			# If any non-NA values could not convert, warn and leave the column untouched

@@ -71,9 +71,41 @@ UAreadCSV <- function(csvfilename, datasetname, Header=TRUE, replace=FALSE,chara
 		# cat("\nLoading..")
 		# Now add new dataset. 		
 		# uadatasets$lst <- c(uadatasets$lst, list(read.csv(csvfilename, header=Header)))
-		options(readr.show_types = FALSE) 
+		options(readr.show_types = FALSE)
+
+		## Excel writes (and honors) a "sep=X" directive as the very first line of a CSV, often after
+		## a UTF-8 BOM. readr treats that line as the header, so the real header and data rows end up
+		## crammed into the first column(s). Detect it, skip it, and use the delimiter it declares.
+		skipLines = 0
+		firstLine = tryCatch({
+				con = file(csvfilename, encoding = "UTF-8-BOM")
+				tryCatch(readLines(con, n = 1, warn = FALSE), finally = close(con))
+			}, error = function(e) character(0), warning = function(w) character(0))
+		if(length(firstLine) == 1)
+		{
+			sepDirective = regmatches(firstLine, regexec('^"?sep=(.)"?[[:space:]]*$', firstLine, ignore.case = TRUE))[[1]]
+			if(length(sepDirective) == 2)
+			{
+				skipLines = 1
+				## don't inject a quote or backslash into the generated command below
+				if(!(sepDirective[2] %in% c("'", "\\")))
+				{
+					sepCh = sepDirective[2]
+				}
+			}
+		}
+
+		## An empty grouping character means "use the default" (as the CSV Options dialog says).
+		## readr only applies its default (',' with decimal '.', '.' with decimal ',') when
+		## grouping_mark is omitted; an explicit '' turns grouping off and "2,553" stays text.
+		groupingArg = ''
+		if(!is.null(groupingChar) && nzchar(groupingChar))
+		{
+			groupingArg = paste(', grouping_mark = \'', groupingChar, '\'', sep='')
+		}
+
 		#R command to open data file //, show_col_types = FALSE
-		corecommand= paste('readr::read_delim(file = \'',csvfilename,'\', col_names = ',Header,',delim = \'',sepCh,'\', locale = locale(decimal_mark = \'',deciCh,'\', grouping_mark = \'',groupingChar,'\'))', sep='')
+		corecommand= paste('readr::read_delim(file = \'',csvfilename,'\', col_names = ',Header,',delim = \'',sepCh,'\', skip = ',skipLines,', locale = locale(decimal_mark = \'',deciCh,'\'',groupingArg,'))', sep='')
 		
 		#reset global error-warning flag
 		eval(parse(text="bsky_opencommand_execution_an_exception_occured = FALSE"), envir=globalenv())

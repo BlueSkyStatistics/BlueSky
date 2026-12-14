@@ -11,12 +11,13 @@
 #   2. Passes the parent's .libPaths() to the child explicitly.
 #   3. The child never launches the browser (launch.browser = FALSE). The PARENT
 #      opens it after confirming the port is listening (browseURL, then
-#      /usr/bin/open on macOS as a fallback).
+#      the macOS 'open' command as a fallback).
 #   4. Child stdout/stderr go to a log file; if the child dies or never starts
 #      listening, the last log lines are printed instead of a false
 #      "launched" message.
 #   5. Falls back to a free random port if 2468 is taken.
-#   6. supervise = TRUE: child is killed when the BlueSky R session ends, so no
+#   6. A watchdog in the child (ps package, every 5 s) ends it when the BlueSky R
+#      session ends, so no
 #      orphaned server keeps holding the port.
 #
 # Requires: callr (install.packages("callr")), httpuv (installed with shiny).
@@ -59,7 +60,7 @@
 .bsky_gb_open_browser <- function(url) {
 	ok <- tryCatch({ utils::browseURL(url); TRUE }, error = function(e) FALSE)
 	if (!ok && identical(Sys.info()[["sysname"]], "Darwin")) {
-		ok <- tryCatch(system2("/usr/bin/open", shQuote(url)) == 0, error = function(e) FALSE)
+		ok <- tryCatch(system2("open", shQuote(url)) == 0, error = function(e) FALSE)   # macOS 'open' command, found via PATH
 	}
 	if (!ok) message("Could not open a browser automatically. Open this URL manually: ", url)
 	invisible(ok)
@@ -129,7 +130,7 @@ BSkyGraphBuilderDiagnose <- function(port = 2468) {
 		'for (v in c("R_HOME","R_LIBS","R_LIBS_USER","R_BROWSER","LANG","LC_ALL","TMPDIR","HOME"))',
 		'  cat(sprintf("%-12s = %s\\n", v, Sys.getenv(v, "<unset>")))',
 		'cat("PATH =", Sys.getenv("PATH"), "\\n")',
-		'cat("/usr/bin/open exists:", file.exists("/usr/bin/open"), "\\n")',
+		'cat("open command found:", nzchar(Sys.which("open")), "\\n")',
 		sprintf("pk <- c(%s)", paste(dQuote(.bsky_gb_required_pkgs, FALSE), collapse = ", ")),
 		'for (p in pk) cat(sprintf("%-12s %s\\n", p, if (requireNamespace(p, quietly = TRUE)) as.character(packageVersion(p)) else "** MISSING **"))'
 	), script)
@@ -206,7 +207,19 @@ BSkyGraphBuilderSubprocLaunchInternal <- function(tempDatasetRDataFilePath = c()
 
 	proc <- tryCatch(
 		callr::r_bg(
-			func = function(core, datafile, port, height, title) {
+			func = function(core, datafile, port, height, title, parent_pid) {
+				# Watchdog (replaces processx supervise = TRUE / supervisor.exe, which some
+				# antivirus products flag): every 5 s check that the BlueSky R process is
+				# still running; if it is gone, end this Graph Builder process.
+				parent <- tryCatch(ps::ps_handle(parent_pid), error = function(e) NULL)
+				if (!is.null(parent)) {
+					check_parent <- function() {
+						alive <- tryCatch(ps::ps_is_running(parent), error = function(e) TRUE)
+						if (!alive) quit(save = "no", status = 0)
+						later::later(check_parent, 5)
+					}
+					later::later(check_parent, 5)
+				}
 				app <- core(tempDatasetRDataFilePath = datafile,
 							graph_area_height = height,
 							graphBuilderTitle = title)
@@ -214,11 +227,12 @@ BSkyGraphBuilderSubprocLaunchInternal <- function(tempDatasetRDataFilePath = c()
 				shiny::runApp(app, host = "127.0.0.1", port = port, launch.browser = FALSE)
 			},
 			args = list(core = core_fn, datafile = save_tmp_dataset_file, port = port,
-						height = graph_area_height, title = graphBuilderTitle),
+						height = graph_area_height, title = graphBuilderTitle,
+						parent_pid = Sys.getpid()),
 			libpath   = .libPaths(),   # child sees the same packages as BlueSky
 			stdout    = log_file,
 			stderr    = "2>&1",
-			supervise = TRUE           # child dies with the BlueSky R session
+			supervise = FALSE          # no supervisor.exe; the watchdog above handles cleanup
 		),
 		error = function(e) {
 			message("Error launching BlueSky Statistics Graph Builder: ", conditionMessage(e))
@@ -299,15 +313,23 @@ BSkyGetRHelpParallelHTTPServerPortNumber_May_Use_LATER <- function(restartHelpSe
 
 	proc <- tryCatch(
 		callr::r_bg(
-			func = function(port_file, sleep_secs) {
+			func = function(port_file, sleep_secs, parent_pid) {
 				options(help_type = "html")
 				p <- tools::startDynamicHelp(NA)
 				writeLines(as.character(p), port_file)
-				# Keep this process alive; Sys.sleep services the HTTP server on Unix
-				repeat Sys.sleep(sleep_secs)
+				# Keep this process alive (Sys.sleep services the HTTP server on Unix).
+				# Watchdog instead of processx supervise/supervisor.exe: wake every few
+				# seconds and exit once the BlueSky R process is gone.
+				parent <- tryCatch(ps::ps_handle(parent_pid), error = function(e) NULL)
+				repeat {
+					Sys.sleep(min(5, sleep_secs))
+					if (!is.null(parent) && !tryCatch(ps::ps_is_running(parent), error = function(e) TRUE))
+						quit(save = "no", status = 0)
+				}
 			},
-			args = list(port_file = port_file, sleep_secs = sleep_secs),
-			libpath = .libPaths(), stdout = log_file, stderr = "2>&1", supervise = TRUE),
+			args = list(port_file = port_file, sleep_secs = sleep_secs, parent_pid = Sys.getpid()),
+			libpath = .libPaths(), stdout = log_file, stderr = "2>&1",
+			supervise = FALSE),   # no supervisor.exe; the watchdog above handles cleanup
 		error = function(e) { message("Could not start R help server: ", conditionMessage(e)); NULL })
 	if (is.null(proc)) return(invisible(0))
 
@@ -1748,11 +1770,12 @@ BSkyGraphBuilderInternalCore <- function(tempDatasetRDataFilePath = c(), graph_a
 			###########################################################################
 			
 			# Remove all dataset rows where NA is present in Grouping variable if selected
-			if (input$x_var != "") {
+			# (not for pie charts: their X/Y inputs are hidden and may hold a leftover variable)
+			if (input$x_var != "" && input$plot_type != "pie") {
 			  bsky_temp_df <- bsky_temp_df[!is.na(bsky_temp_df[[input$x_var]]), , drop = FALSE]
 			}
 			
-			if (input$y_var != "") {
+			if (input$y_var != "" && input$plot_type != "pie") {
 			  bsky_temp_df <- bsky_temp_df[!is.na(bsky_temp_df[[input$y_var]]), , drop = FALSE]
 			}
 			
@@ -2111,6 +2134,10 @@ BSkyGraphBuilderInternalCore <- function(tempDatasetRDataFilePath = c(), graph_a
 		plot_type <- input$plot_type
 
 		p = NULL
+		# Scatter only: category levels of an X/Y axis that was jittered as a categorical
+		# axis (drawn at positions 1, 2, 3, ...). NULL when not applicable.
+		scatter_x_cat_levels <- NULL
+		scatter_y_cat_levels <- NULL
 		
 		
 		if (input$plot_type %in% c("scatter", "line", "histogram","bar","box","dot")) {
@@ -2159,8 +2186,51 @@ BSkyGraphBuilderInternalCore <- function(tempDatasetRDataFilePath = c(), graph_a
 			if (show_jitter) {
 			  set.seed(2469)
 			  #bsky_temp_df$x_var_jit <- jitter(bsky_temp_df[[input$x_var]], amount = ifelse((class(bsky_temp_df[[input$x_var]]) %in% c("POSIXct","Date")), "(jitter_width*10)*60", jitter_width))
-			  bsky_temp_df$x_var_jit <- jitter(bsky_temp_df[[input$x_var]], amount = jitter_width)
-			  bsky_temp_df$y_var_jit <- jitter(bsky_temp_df[[input$y_var]], amount = jitter_width)
+			  # Jitter rules by axis type:
+			  #  - categorical (factor/character/logical) axis: points are spread within each
+			  #    category's band (axis drawn at positions 1, 2, 3, ... labelled with the
+			  #    category names); spread = slider value as a fraction of the gap between
+			  #    categories, capped at 0.4 so points never spill into the next category
+			  #  - numeric axis: jittered only when the other axis is numeric too; next to a
+			  #    categorical axis it keeps its exact values. Spread is relative to that axis's
+			  #    data range (slider x 10% of the range: 0.1 -> +-1%, 1 -> +-10%), so the slider
+			  #    looks the same whatever the variable's scale or units
+			  #  - slider at 0 means no jitter on any axis
+			  #  - Date/time axis: never jittered
+			  x_col_raw <- bsky_temp_df[[input$x_var]]
+			  y_col_raw <- bsky_temp_df[[input$y_var]]
+			  is_cat_axis <- function(v) is.factor(v) || is.character(v) || is.logical(v)
+			  cat_axis_levels <- function(v) if (is.factor(v)) levels(droplevels(v)) else sort(unique(as.character(v[!is.na(v)])))
+			  x_is_cat <- is_cat_axis(x_col_raw)
+			  y_is_cat <- is_cat_axis(y_col_raw)
+			  cat_spread <- min(jitter_width, 0.4)
+			  num_jitter <- function(v) {
+				span <- diff(range(v, na.rm = TRUE))
+				if (!is.finite(span) || span == 0) span <- max(abs(v), 1, na.rm = TRUE)  # all values equal
+				amt <- jitter_width * 0.1 * span
+				# jitter() treats amount = 0 as 'use its default', so skip explicitly when the slider is 0
+				if (amt > 0) jitter(v, amount = amt) else v
+			  }
+			  
+			  if (x_is_cat) {
+				scatter_x_cat_levels <- cat_axis_levels(x_col_raw)
+				bsky_temp_df$x_var_jit <- match(as.character(x_col_raw), scatter_x_cat_levels) +
+										  runif(nrow(bsky_temp_df), -cat_spread, cat_spread)
+			  } else if (is.numeric(x_col_raw) && !y_is_cat) {
+				bsky_temp_df$x_var_jit <- num_jitter(x_col_raw)
+			  } else {
+				bsky_temp_df$x_var_jit <- x_col_raw
+			  }
+			  
+			  if (y_is_cat) {
+				scatter_y_cat_levels <- cat_axis_levels(y_col_raw)
+				bsky_temp_df$y_var_jit <- match(as.character(y_col_raw), scatter_y_cat_levels) +
+										  runif(nrow(bsky_temp_df), -cat_spread, cat_spread)
+			  } else if (is.numeric(y_col_raw) && !x_is_cat) {
+				bsky_temp_df$y_var_jit <- num_jitter(y_col_raw)
+			  } else {
+				bsky_temp_df$y_var_jit <- y_col_raw
+			  }
 			} else {
 			  bsky_temp_df$x_var_jit <- bsky_temp_df[[input$x_var]]
 			  bsky_temp_df$y_var_jit <- bsky_temp_df[[input$y_var]]
@@ -2232,8 +2302,14 @@ BSkyGraphBuilderInternalCore <- function(tempDatasetRDataFilePath = c(), graph_a
 				# Smart dummy coordinates with invisble points for group color legends to work
 				##########################
 				
-				x_mid <- median(bsky_temp_df$x_var_jit, na.rm = TRUE)
-				y_mid <- median(bsky_temp_df$y_var_jit, na.rm = TRUE)
+				# Position of the invisible legend points: median for numeric and Date/time
+				# axes (as before); for categorical (factor/character) axes use the first
+				# observed value, since median() fails on those ("need numeric data")
+				legend_anchor <- function(v) {
+				  if (is.numeric(v) || inherits(v, c("Date", "POSIXct"))) median(v, na.rm = TRUE) else v[!is.na(v)][1]
+				}
+				x_mid <- legend_anchor(bsky_temp_df$x_var_jit)
+				y_mid <- legend_anchor(bsky_temp_df$y_var_jit)
 
 				legend_df <- data.frame(
 				  x = rep(x_mid, length(group_colors)),
@@ -2277,7 +2353,8 @@ BSkyGraphBuilderInternalCore <- function(tempDatasetRDataFilePath = c(), graph_a
 			)
 
 			# === Smooth layer (optional) ===
-			if (input$scatter_smooth != "") {
+			# (skipped when a categorical axis was jittered: the fit would use category positions)
+			if (input$scatter_smooth != "" && is.null(scatter_x_cat_levels) && is.null(scatter_y_cat_levels)) {
 			  se_val <- input$std_error_band %||% FALSE
 			  conf_int_val <- input$smooth_confInt %||% 0.95
 
@@ -2322,6 +2399,14 @@ BSkyGraphBuilderInternalCore <- function(tempDatasetRDataFilePath = c(), graph_a
 			}
 			
 			p <- p + labs(x = input$x_var, y = input$y_var)
+			
+			# Jittered categorical axes are drawn at positions 1, 2, 3, ...: show the category names
+			if (!is.null(scatter_x_cat_levels)) {
+			  p <- p + scale_x_continuous(breaks = seq_along(scatter_x_cat_levels), labels = scatter_x_cat_levels, minor_breaks = NULL)
+			}
+			if (!is.null(scatter_y_cat_levels)) {
+			  p <- p + scale_y_continuous(breaks = seq_along(scatter_y_cat_levels), labels = scatter_y_cat_levels, minor_breaks = NULL)
+			}
 			
 		   }
 		   
@@ -3456,7 +3541,9 @@ BSkyGraphBuilderInternalCore <- function(tempDatasetRDataFilePath = c(), graph_a
 
 				# Handle horizontal lines if y is numeric
 				if (is_y_numeric && !is.null(hlines()) && nrow(hlines()) > 0) {
-					x_val <- if (!is.null(x_range)) {
+					x_val <- if (!is.null(scatter_x_cat_levels)) {
+								  length(scatter_x_cat_levels)  # jittered categorical x: last category position
+								} else if (!is.null(x_range)) {
 								  x_range[2]
 								} else {
 								  x_data <- plot_data[[input$x_var]]
@@ -3491,7 +3578,9 @@ BSkyGraphBuilderInternalCore <- function(tempDatasetRDataFilePath = c(), graph_a
 
 				# Handle vertical lines if x is numeric
 				if (is_x_numeric && !is.null(vlines()) && nrow(vlines()) > 0) {
-					y_val <- if (!is.null(y_range)) {
+					y_val <- if (!is.null(scatter_y_cat_levels)) {
+								  length(scatter_y_cat_levels)  # jittered categorical y: last category position
+								} else if (!is.null(y_range)) {
 								  y_range[2]
 								} else {
 								  y_data <- plot_data[[input$y_var]]
@@ -3536,106 +3625,111 @@ BSkyGraphBuilderInternalCore <- function(tempDatasetRDataFilePath = c(), graph_a
 			}
 		}
 
-		#################################################################################
-		# Change to log scale log10, log2, or the natural log. The default is continuous.
-		# The log transform will fail if there is zero or negative in the data
-		#################################################################################
-		if (input$x_scale != "continuous" && input$x_var != "" && is.numeric(bsky_temp_df[[input$x_var]])) {
-		  p <- p + switch(input$x_scale,
-			"log10" = scale_x_continuous(trans = log10_trans(), breaks = scales::pretty_breaks(n = 10)),
-											#breaks = trans_breaks("log10", function(x) 10^x),
-											#labels = trans_format("log10", math_format(10^.x))),
-			"log2" = scale_x_continuous(trans = log2_trans(), breaks = scales::pretty_breaks(n = 10)),
-											#breaks = trans_breaks("log2", function(x) 2^x),
-											#labels = trans_format("log2", math_format(2^.x))),
-			"log" = scale_x_continuous(trans = log_trans(), breaks = scales::pretty_breaks(n = 10)) #,
-											#breaks = trans_breaks("log", function(x) exp(x)),
-											#labels = trans_format("log", math_format(e^.x)))
-			)
-		}
-		if (input$y_scale != "continuous" && input$y_var != "" && is.numeric(bsky_temp_df[[input$y_var]])) {
-		  p <- p + switch(input$y_scale,
-		   "log10" = scale_y_continuous(trans = log10_trans(), breaks = scales::pretty_breaks(n = 10)),
-											#breaks = trans_breaks("log10", function(x) 10^x),
-											#labels = trans_format("log10", math_format(10^.x))),
-			"log2" = scale_y_continuous(trans = log2_trans(), breaks = scales::pretty_breaks(n = 10)),
-											#breaks = trans_breaks("log2", function(x) 2^x),
-											#labels = trans_format("log2", math_format(2^.x))),
-			"log" = scale_y_continuous(trans = log_trans(), breaks = scales::pretty_breaks(n = 10)) #,
-											#breaks = trans_breaks("log", function(x) exp(x)),
-											#labels = trans_format("log", math_format(e^.x)))
-		  )
-		}
+		# Axis scales (log / continuous / date) apply to x-y plots only. A pie chart has no
+		# X/Y axes, and its hidden X/Y inputs can still hold a variable from an earlier plot
+		# (e.g. a numeric X from a scatter), which would add a numeric X scale and break the pie.
+		if (!identical(plot_type, "pie")) {
+			#################################################################################
+			# Change to log scale log10, log2, or the natural log. The default is continuous.
+			# The log transform will fail if there is zero or negative in the data
+			#################################################################################
+			if (input$x_scale != "continuous" && input$x_var != "" && is.numeric(bsky_temp_df[[input$x_var]])) {
+			  p <- p + switch(input$x_scale,
+				"log10" = scale_x_continuous(trans = log10_trans(), breaks = scales::pretty_breaks(n = 10)),
+												#breaks = trans_breaks("log10", function(x) 10^x),
+												#labels = trans_format("log10", math_format(10^.x))),
+				"log2" = scale_x_continuous(trans = log2_trans(), breaks = scales::pretty_breaks(n = 10)),
+												#breaks = trans_breaks("log2", function(x) 2^x),
+												#labels = trans_format("log2", math_format(2^.x))),
+				"log" = scale_x_continuous(trans = log_trans(), breaks = scales::pretty_breaks(n = 10)) #,
+												#breaks = trans_breaks("log", function(x) exp(x)),
+												#labels = trans_format("log", math_format(e^.x)))
+				)
+			}
+			if (input$y_scale != "continuous" && input$y_var != "" && is.numeric(bsky_temp_df[[input$y_var]])) {
+			  p <- p + switch(input$y_scale,
+			   "log10" = scale_y_continuous(trans = log10_trans(), breaks = scales::pretty_breaks(n = 10)),
+												#breaks = trans_breaks("log10", function(x) 10^x),
+												#labels = trans_format("log10", math_format(10^.x))),
+				"log2" = scale_y_continuous(trans = log2_trans(), breaks = scales::pretty_breaks(n = 10)),
+												#breaks = trans_breaks("log2", function(x) 2^x),
+												#labels = trans_format("log2", math_format(2^.x))),
+				"log" = scale_y_continuous(trans = log_trans(), breaks = scales::pretty_breaks(n = 10)) #,
+												#breaks = trans_breaks("log", function(x) exp(x)),
+												#labels = trans_format("log", math_format(e^.x)))
+			  )
+			}
 		
-		if (input$x_scale == "continuous" && input$x_var != "" && is.numeric(bsky_temp_df[[input$x_var]])) {
-			p <- p + scale_x_continuous(breaks = scales::pretty_breaks(n = 10))
-		}
+			if (input$x_scale == "continuous" && input$x_var != "" && is.numeric(bsky_temp_df[[input$x_var]])) {
+				p <- p + scale_x_continuous(breaks = scales::pretty_breaks(n = 10))
+			}
 		
-		# if (inherits(current_data()[[input$x_var]], "Date")) {
-		  # p <- p + scale_x_date(date_labels = input$axis_date_format, breaks = scales::pretty_breaks(n = 10))
-		# } else if (inherits(current_data()[[input$x_var]], "POSIXct")) {
-		  # p <- p + scale_x_datetime(date_labels = paste(input$axis_date_format, input$axis_time_format), breaks = scales::pretty_breaks(n = 10))
-		# }
+			# if (inherits(current_data()[[input$x_var]], "Date")) {
+			  # p <- p + scale_x_date(date_labels = input$axis_date_format, breaks = scales::pretty_breaks(n = 10))
+			# } else if (inherits(current_data()[[input$x_var]], "POSIXct")) {
+			  # p <- p + scale_x_datetime(date_labels = paste(input$axis_date_format, input$axis_time_format), breaks = scales::pretty_breaks(n = 10))
+			# }
 		
-		if (inherits(current_data()[[input$x_var]], "Date")) {
-		  if (nzchar(input$axis_date_format)) {
-			p <- p + scale_x_date(
-			  date_labels = input$axis_date_format,
-			  breaks = scales::pretty_breaks(n = 10)
-			)
-		  } else {
-			p <- p + scale_x_date(
-			  breaks = scales::pretty_breaks(n = 10)
-			)
-		  }
-		} else if (inherits(current_data()[[input$x_var]], "POSIXct")) {
-		  if (nzchar(input$axis_date_format) || nzchar(input$axis_time_format)) {
-			combined_format <- trimws(paste(input$axis_date_format, input$axis_time_format))
-			p <- p + scale_x_datetime(
-			  date_labels = combined_format,
-			  breaks = scales::pretty_breaks(n = 10)
-			)
-		  } else {
-			p <- p + scale_x_datetime(
-			  breaks = scales::pretty_breaks(n = 10)
-			)
-		  }
-		}
+			if (inherits(current_data()[[input$x_var]], "Date")) {
+			  if (nzchar(input$axis_date_format)) {
+				p <- p + scale_x_date(
+				  date_labels = input$axis_date_format,
+				  breaks = scales::pretty_breaks(n = 10)
+				)
+			  } else {
+				p <- p + scale_x_date(
+				  breaks = scales::pretty_breaks(n = 10)
+				)
+			  }
+			} else if (inherits(current_data()[[input$x_var]], "POSIXct")) {
+			  if (nzchar(input$axis_date_format) || nzchar(input$axis_time_format)) {
+				combined_format <- trimws(paste(input$axis_date_format, input$axis_time_format))
+				p <- p + scale_x_datetime(
+				  date_labels = combined_format,
+				  breaks = scales::pretty_breaks(n = 10)
+				)
+			  } else {
+				p <- p + scale_x_datetime(
+				  breaks = scales::pretty_breaks(n = 10)
+				)
+			  }
+			}
 
 		
-		if (input$y_scale == "continuous" && input$y_var != "" && is.numeric(bsky_temp_df[[input$y_var]])) {
-			p <- p + scale_y_continuous(breaks = scales::pretty_breaks(n = 10))
-		}
+			if (input$y_scale == "continuous" && input$y_var != "" && is.numeric(bsky_temp_df[[input$y_var]])) {
+				p <- p + scale_y_continuous(breaks = scales::pretty_breaks(n = 10))
+			}
 		
-		# if (inherits(current_data()[[input$y_var]], "Date")) {
-		  # p <- p + scale_y_date(breaks = scales::pretty_breaks(n = 10))
-		# } else if (inherits(current_data()[[input$y_var]], "POSIXct")) {
-		  # p <- p + scale_y_datetime(breaks = scales::pretty_breaks(n = 10))
-		# }
+			# if (inherits(current_data()[[input$y_var]], "Date")) {
+			  # p <- p + scale_y_date(breaks = scales::pretty_breaks(n = 10))
+			# } else if (inherits(current_data()[[input$y_var]], "POSIXct")) {
+			  # p <- p + scale_y_datetime(breaks = scales::pretty_breaks(n = 10))
+			# }
 		
-		if (inherits(current_data()[[input$y_var]], "Date")) {
-		  if (nzchar(input$axis_date_format)) {
-			p <- p + scale_y_date(
-			  date_labels = input$axis_date_format,
-			  breaks = scales::pretty_breaks(n = 10)
-			)
-		  } else {
-			p <- p + scale_y_date(
-			  breaks = scales::pretty_breaks(n = 10)
-			)
-		  }
-		} else if (inherits(current_data()[[input$y_var]], "POSIXct")) {
-		  if (nzchar(input$axis_date_format) || nzchar(input$axis_time_format)) {
-			combined_format <- trimws(paste(input$axis_date_format, input$axis_time_format))
-			p <- p + scale_y_datetime(
-			  date_labels = combined_format,
-			  breaks = scales::pretty_breaks(n = 10)
-			)
-		  } else {
-			p <- p + scale_y_datetime(
-			  breaks = scales::pretty_breaks(n = 10)
-			)
-		  }
+			if (inherits(current_data()[[input$y_var]], "Date")) {
+			  if (nzchar(input$axis_date_format)) {
+				p <- p + scale_y_date(
+				  date_labels = input$axis_date_format,
+				  breaks = scales::pretty_breaks(n = 10)
+				)
+			  } else {
+				p <- p + scale_y_date(
+				  breaks = scales::pretty_breaks(n = 10)
+				)
+			  }
+			} else if (inherits(current_data()[[input$y_var]], "POSIXct")) {
+			  if (nzchar(input$axis_date_format) || nzchar(input$axis_time_format)) {
+				combined_format <- trimws(paste(input$axis_date_format, input$axis_time_format))
+				p <- p + scale_y_datetime(
+				  date_labels = combined_format,
+				  breaks = scales::pretty_breaks(n = 10)
+				)
+			  } else {
+				p <- p + scale_y_datetime(
+				  breaks = scales::pretty_breaks(n = 10)
+				)
+			  }
+			}
 		}
 		
 
@@ -3697,9 +3791,12 @@ BSkyGraphBuilderInternalCore <- function(tempDatasetRDataFilePath = c(), graph_a
 				  p <- p + ylab(input$y_axis_label)
 				}
 				
+				# Keep the ggplot version for downloads: for a pie chart on the plotly canvas,
+				# p is replaced by a plot_ly() object below, which ggsave() cannot write
+				p_for_download <- p
 				observe({
-					#`p` is the ggplot object (not the plotly object yet)
-					current_plot_obj(p)
+					#`p_for_download` is the ggplot object (not the plotly object)
+					current_plot_obj(p_for_download)
 				})
 
 			if(FALSE){
