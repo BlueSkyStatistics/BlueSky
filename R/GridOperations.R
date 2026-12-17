@@ -856,12 +856,15 @@ BSkyMultipleEditDataGrid <-function (startRow = 2, startCol = 1, noOfRows = 4, n
             else if ("numeric" %in% classOfVariable || "integer" %in%
                 classOfVariable) {
                 every_column_temp <- every_column
-                every_column_na_removed = every_column[!is.na(every_column)]
-                empty_string_count <- sum(nchar(every_column_na_removed) ==
-                  0)
+                # A value is missing, not text, when it is NA, blank or the
+                # string "NA". Undo sends a cell that was NA back as NA, and
+                # counting it as a failed conversion turned the whole column
+                # into character. Only a present value that as.numeric()
+                # cannot read (e.g. "abc") makes the column character.
+                is_missing <- is.na(every_column) | !nzchar(trimws(every_column)) |
+                  every_column == "NA"
                 every_column = suppressWarnings(as.numeric(every_column))
-                empty_numeric_count <- sum(is.na(every_column) ==
-                  TRUE)
+                not_a_number <- any(!is_missing & is.na(every_column))
                 # A pasted value forces the destination to widen past integer
                 # if it has a decimal place, or if it falls outside R's
                 # 32-bit integer range (as.integer() would silently return
@@ -898,7 +901,7 @@ BSkyMultipleEditDataGrid <-function (startRow = 2, startCol = 1, noOfRows = 4, n
                   # final stored type.
                   every_column <- suppressWarnings(as.integer(every_column))
                 }
-                if (empty_string_count != empty_numeric_count) {
+                if (not_a_number) {
                   every_column <- every_column_temp
                   if (isDesign) {
                     eval(parse(text = paste(".GlobalEnv$", dataSetNameOrIndex,
