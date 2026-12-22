@@ -2247,16 +2247,26 @@ BSkyMakeColumnNumericNew <- function(colNameOrIndex, dataSetNameOrIndex) {
 
 				# Use the LC_MONETARY separators (e.g. decimal "," on Polish). R keeps LC_NUMERIC=C,
 				# so decimal_point is always "." and thousands_sep is always ""
+				# Work in UTF-8 so the Unicode spaces and apostrophes below match in any session
+				# encoding (the app's R runs in Windows-1252 on a Spanish or German Windows machine)
 				localeInfo   <- Sys.localeconv()
-				deciCh       <- localeInfo[["mon_decimal_point"]]
-				groupingChar <- localeInfo[["mon_thousands_sep"]]
+				deciCh       <- enc2utf8(localeInfo[["mon_decimal_point"]])
+				groupingChar <- enc2utf8(localeInfo[["mon_thousands_sep"]])
 				# The C locale (e.g. a macOS app started without LANG) reports no separators at all
 				if (!nzchar(deciCh))       deciCh       <- "."
 				if (!nzchar(groupingChar)) groupingChar <- if (deciCh == ",") "." else ","
 
-				# Strip whitespace first, including Unicode non-breaking spaces;
-				# then blank out whitespace-only strings so they become NA like ""
-				cleaned <- gsub("\\s+", "", var_data, perl = TRUE)
+				# Swiss files group thousands with an apostrophe, typed ' or U+2019 ("1'234.56"). Read either as the
+				# locale's own separator so the grouping check below still applies; no locale uses one as a decimal point
+				cleaned <- enc2utf8(var_data)
+				cleaned <- gsub("'", groupingChar, cleaned, fixed = TRUE)
+				cleaned <- gsub("\u2019", groupingChar, cleaned, fixed = TRUE)
+
+				# Strip whitespace, including the no-break (U+00A0), figure (U+2007) and narrow no-break (U+202F)
+				# spaces that French, Polish or Swedish files put between thousands. "\\s" alone matches none of them.
+				# Then blank out whitespace-only strings so they become NA like ""
+				# (written as R "\u" escapes: a PCRE "\x{202F}" is refused when every value is plain ASCII)
+				cleaned <- gsub("[\\s\u00a0\u2007\u202f]+", "", cleaned, perl = TRUE)
 				cleaned[cleaned == ""] <- NA
 
 				# Remove grouping separator before replacing decimal so "1.234,56" -> "1234,56" -> "1234.56".
